@@ -222,8 +222,8 @@ impl Hosts {
         }
     }
 
-    /// Whether a device from a slot may connect by itself: not if a screen reader uses another
-    /// one, unless we are looking for this one.
+    /// Whether a device from a slot that we didn't call for the active slot may connect: not
+    /// if a screen reader uses another one, unless we are looking for this one.
     pub fn may_connect(&self, address: &str, now: f64) -> bool {
         let mut others: Vec<&str> = (0..SLOTS)
             .filter(|&s| self.hosts[s].connected && (self.hosts[s].wrote || now - self.hosts[s].since < SETTLING))
@@ -248,7 +248,7 @@ impl Hosts {
         if active { 2 } else { u8::from(in_use) }
     }
 
-    /// The slot to go to for a device that connected by itself. None if it is the active one,
+    /// The slot to go to for a device that we didn't call for the active slot. None if it is the active one,
     /// while a PC is in use on USB or another device in the active slot, and while pairing.
     pub fn taken_over_by(&self, address: &str, now: f64) -> Option<Target> {
         let slots = self.slots_of(address);

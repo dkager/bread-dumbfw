@@ -83,11 +83,12 @@ everything in CI, without privileges or KVM.
     change in stock's file.
   - The slots, pairing mode, volume keys and remembered connection work with keys.
   - A simulated phone pairs with a slot, reads the service record and the cell count, writes
-    braille and gets keys. It stays connected while USB is in use. After it leaves, a key
-    calls it back with the saved link key. It takes over from an empty slot, but not from
-    USB, and can end the pairing and pair again.
+    braille and gets keys. It stays connected while USB is in use, and can't call the
+    reader. After it leaves, a key calls it back with the saved link key; after its link
+    times out, the reader calls it back. It can end the pairing and pair again.
   - A second phone pairs with another slot and speaks the standard protocol, as an iPhone.
-    The first may not break in, and switching between them works, also quickly. Windows may
+    Switching between them works, also quickly. Its link times out in the background and the
+    reader calls it back. When it then forgets the reader, its slot is emptied. Windows may
     behave differently.
   - A dead chip changes no setting, and a partition marked as damaged is not written to.
   - The VM is killed five times while settings are being saved. Each time the partition is
@@ -226,19 +227,24 @@ The built-in key map is the BI 40X's, recorded on a real reader. For other model
      the reader still starts on USB. After that each firmware keeps its own keys: a device
      paired in one has to pair again in the other. The PC sees one reader, as both use the
      chip's own address.
-   - The reader looks for the slot's device for 2 minutes after you choose the slot or
-     Bluetooth goes on. When a device has disconnected, the reader waits, as calling it at
-     once could wake a PC that just went to sleep. Choosing the slot again calls it, and so
-     does any key except volume, Home and what is pressed with Home.
+   - The reader calls the slot's device, not the reverse, except while pairing. It calls when
+     you choose the slot, when Bluetooth goes on, and on any key except volume, Home and what
+     is pressed with Home, while it isn't connected. It tries at once, then waits 10, 20, 40
+     and 80 s between tries, and stops.
+   - When a device ends the connection, the reader waits for a key or a slot change: calling
+     could wake a PC that just went to sleep. After a timeout (out of range) it calls the
+     device back on its own from 10 s on, also in the background.
+   - A device that has removed the reader is removed from its slot (`bt2 forgotten by
+     host`). Another failed key check shows `bt2 key check failed`, and then the reader
+     waits as above.
    - The reader plays three rising notes when the device in use connects and three falling
      ones when it disconnects. Switching Bluetooth on gives the same high note twice, off
      the same low note twice, also by airplane mode.
    - Two Bluetooth devices can be connected at a time, besides USB: the one in use, and one
      in the background. The background one gets no keys, but its braille is kept, so going
      back to it is instant.
-   - A device from another slot can connect by itself and then takes over, but not from
-     one with a screen reader, nor from a PC on USB that is in use. In that last case it
-     connects, and you can go to it.
+   - A device from another slot, called back in the background, takes over, but not from one
+     with a screen reader, nor from a PC on USB that is in use.
    - A PC that is plugged in takes over if the slot in use isn't connected.
    - The connection in use is remembered when the reader restarts, unless Bluetooth is off
      or airplane mode on: then it starts on USB. A PC that is already plugged in doesn't
@@ -511,8 +517,12 @@ services they ask for.
     we send its reports.
   - `src/bthid.rs` runs while the radio is on. The reader is visible and accepts pairing
     only in pairing mode, without a code, as it has no keys for digits. Anyone nearby could
-    pair in that time. Otherwise only devices in a slot get a connection, and encrypted.
-    With no slot filled the reader stops listening for calls (`no slots: not connectable`).
+    pair in that time. Otherwise page scan is off, and the service record says
+    HIDNormallyConnectable false. Only devices in a slot get a connection, and encrypted,
+    also one that calls during pairing.
+  - The end of a slot device's link is logged with the chip's reason (`bt1 link ended,
+    reason 08 (timeout)`). A link without HID is left to the kernel, which ends it after a
+    few seconds.
   - A key the kernel makes outside pairing mode, a debug key, or a pairing that doesn't
     last is refused: the device is disconnected, the kernel gets our keys back (so someone
     using a known device's address can't remove its key) and the address gets no channel
@@ -522,7 +532,7 @@ services they ask for.
   - Two devices can be connected, as with only one a phone kept trying every 15 to 45 s while
     another device was in use. A third makes one go: one that sits idle before one a screen
     reader uses, then the one connected longest; never the one you chose or the active
-    slot's. The device sent away is refused for a minute, so two that call back by themselves
+    slot's. The device sent away is refused for a minute, so two that keep reconnecting
     don't push each other away in turn. Tried on a BI 40X with a PC and an iPhone.
   - No device can hold up another: what has to go waits in a queue per channel and goes when
     the device takes it. One that takes nothing for a second (time to renew encryption) is
@@ -536,14 +546,11 @@ services they ask for.
     write every 68 ms instead of 30). So every link asks the chip for a turn every 10 ms (QoS and flow
     specification, best effort) and uses single-slot packets only (DM1, DH1, 2-DH1, 3-DH1; a
     report is under 54 bytes). Asking for 20, 25 or 40 ms changes nothing: L2CAP echo times
-    show the chip polls every 10 ms whatever is asked. Leading every link and page scan every
-    2.56 s (below) don't change the speed.
+    show the chip polls every 10 ms whatever is asked. Leading every link (below) doesn't
+    change the speed.
   - **The reader leads every link:** when it calls, it allows no role switch; when a device
     calls, it asks to lead (kernel link mode and default link policy, set at each start).
     Stock asks to lead too, but allows a role switch.
-  - **Page scan every 2.56 s** for 11.25 ms instead of every 1.28 s: the kernel's defaults
-    (management command Set Default System Configuration), so the kernel uses them whenever
-    it sets page scan.
   - **BLE is off** (management command Set Low Energy): only classic Bluetooth is used. The
     chip line in the log says so ("ble host off").
   - **Sending power** stays at the chip's default, at most 11 dBm; its power control lowers

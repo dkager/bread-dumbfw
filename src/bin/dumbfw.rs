@@ -714,6 +714,19 @@ impl bthid::Reader for Bluetooth {
         st.refresh();
     }
 
+    fn refused(&self, address: &str, forgotten: bool) {
+        let mut st = fw().state.lock().unwrap();
+        let names: Vec<_> = st.hosts.slots_of(address).into_iter().map(Target::name).collect();
+        if names.is_empty() {
+            return;
+        }
+        if forgotten {
+            st.hosts.remove_device(address);
+            st.save_hosts();
+        }
+        st.notice(&format!("{} {}", names.join(" "), if forgotten { "forgotten by host" } else { "key check failed" }));
+    }
+
     fn failed(&self) {
         // This is the service's own thread, and switching off waits for that to end.
         std::thread::spawn(|| loop {

@@ -95,7 +95,7 @@ impl Services {
             (0x0209, Bool(true)), // runs on a battery: hosts may save its power (not in stock)
             (0x020b, U16(0x0100)),
             (0x020c, U16(0x0c80)),
-            (0x020d, Bool(true)), // a host can connect too
+            (0x020d, Bool(false)), // hosts needn't connect: the reader calls them
             (0x020e, Bool(false)),
             (0x020f, U16(0x0640)),
             (0x0210, U16(0x0320)),

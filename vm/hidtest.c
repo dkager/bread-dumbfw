@@ -548,21 +548,34 @@ static void bluetooth_chord(void)
     scan(123, 0);
 }
 
-/* Waits until the firmware's log, from where it was read last, says a setting is saved:
- * until then it refuses to switch Bluetooth again. */
-static int saved(int log)
+/* Waits until the firmware's log, from where it was read last, has `text`. */
+static int logs(int log, const char *text, long timeout_ms)
 {
     char line[1024];
-    for (long waited = 0; waited <= 10000; waited += 20) {
+    for (long waited = 0; waited <= timeout_ms; waited += 20) {
         ssize_t n;
         while ((n = read(log, line, sizeof line - 1)) >= 0 || errno == EPIPE) {
             line[n < 0 ? 0 : n] = 0;
-            if (strstr(line, "settings: saved BluetoothEnabled"))
+            if (strstr(line, text))
                 return 1;
         }
         sleep_ms(20);
     }
     return 0;
+}
+
+/* A setting is saved: until then the firmware refuses to switch Bluetooth again. */
+static int saved(int log)
+{
+    return logs(log, "settings: saved BluetoothEnabled", 10000);
+}
+
+/* The kernel's log from now on. */
+static int log_from_now(void)
+{
+    int log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    lseek(log, 0, SEEK_END);
+    return log;
 }
 
 static void volume_up(int buttons)
@@ -788,21 +801,36 @@ static void phone_test(void)
     check_says("usb", 2000);
     phone("leave");
     sleep_ms(3500);
+    int log = log_from_now();
     phone("come");
-    sleep_ms(3000);
-    check_shows(BRAILLE_DISPLAY, "a device connects, but usb is in use");
+    sleep_ms(3000); /* run-pid1.sh checks fakechip's line that nobody answers */
+    check_shows(BRAILLE_DISPLAY, "a device can't call: usb stays");
     home_command(1, 100);
     check_shows(SAYS(BT1, PHONE_NAME), "to that device");
     sleep_ms(3500);
-    check_shows(PC, "it was connected already");
+    check(shows(PC, 10000), "the reader calls it", NULL);
     phone("leave");
     home_command(5, 100);
     check_shows(SAYS(BT5, EMPTY), "an empty slot");
     sleep_ms(3500);
     phone("come");
-    check_shows(SAYS(BT1, PHONE_NAME), "a device takes over from an idle slot");
+    sleep_ms(3000);
+    check_shows(SLOT(BT5, "⣤", "⣮⣵"), "nor while an empty slot is active");
+    home_command(1, 100);
     sleep_ms(3500);
-    check_shows(PC, "with its braille");
+    check(shows(PC, 10000), "its slot again: called", NULL);
+
+    /* Its link times out: called back by itself, slowly. Ended by the device: not. */
+    phone("lost");
+    check(logs(log, "bt1 link ended, reason 08 (timeout)", 3000), "a link that times out: its reason logged", NULL);
+    check_shows(SLOT(BT1, "⣶", "⣮⣵"), "the device is gone");
+    sleep_ms(5000);
+    check_shows(SLOT(BT1, "⣶", "⣮⣵"), "not called back at once");
+    check(shows(PC, 15000), "called back after 10 s", NULL);
+    phone("leave");
+    check(logs(log, "bt1 link ended, reason 13 (host ended it)", 3000), "a link the device ends: its reason logged", NULL);
+    tap(41, 50);
+    check(shows(PC, 10000), "a key connects it", NULL);
 
     phone("unplug");
     check_shows(SLOT(BT1, "⣤", "⣮⣵"), "the device ends the pairing");
@@ -817,8 +845,8 @@ static void phone_test(void)
     phone("phone2");
     check(shows(P2, 10000), "a second device pairs", NULL);
     phone("come");
-    sleep_ms(4000);
-    check_shows(P2, "the first may not break in, though it stays connected");
+    sleep_ms(3000);
+    check_shows(P2, "the first can't call in");
     /* It speaks the standard protocol: thumb left is Pan Left, bit 3 of the second byte. */
     scan(61, 1);
     check_shows("⠀⠈", "a key for the second, in the standard protocol");
@@ -838,6 +866,27 @@ static void phone_test(void)
     check(shows(P2, 25000), "quickly to and fro ends at the second", NULL);
     home_command(1, 30);
     check(shows(PC, 25000), "and the first still connects", NULL);
+
+    /* The second's link times out while the first is in use: it comes back in the background. */
+    home_command(3, 100);
+    check(shows(P2, 10000), "the second again", NULL);
+    home_command(1, 100);
+    check(shows(PC, 10000), "and the first, the second in the background", NULL);
+    phone("lost2");
+    check(logs(log, "bt3 link ended, reason 08 (timeout)", 3000), "the second times out", NULL);
+    check(logs(log, "bluetooth: bt3 connected", 20000), "it is called back in the background", NULL);
+    check_shows(PC, "the first stays in use");
+
+    /* A device that dropped its key: its slot is emptied. */
+    phone("forget2");
+    phone("leave2");
+    home_command(3, 100);
+    check(logs(log, "shown: bt3 forgotten by host", 10000), "a device without our key: told", NULL);
+    sleep_ms(3500);
+    check_shows(SLOT(BT3, "⣤", "⣮⣵"), "and its slot is empty");
+    close(log);
+    home_command(1, 100);
+    check(shows(PC, 10000), "back to the first", NULL);
 }
 
 static void slots_test(int buttons)
@@ -875,8 +924,7 @@ static void slots_test(int buttons)
     braille(on, "⠃⠇⠥⠑⠞⠕⠕⠞⠓ ⠕⠝");
     braille(off, "⠃⠇⠥⠑⠞⠕⠕⠞⠓ ⠕⠋⠋");
     int switched = 0;
-    int log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
-    lseek(log, 0, SEEK_END);
+    int log = log_from_now();
     /* With Home and volume down: off goes to usb, whose PC has the routing keys. */
     for (int i = 0; i < 40; i++) {
         bluetooth_chord();

@@ -18,10 +18,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Between attempts to reach a device. One takes the chip 5 s.
-const RETRY: Duration = Duration::from_secs(10);
-const TRIES: u32 = 12;
-/// A device that has just paired connects by itself, once it has looked at our services.
+/// Tries to reach a device: one at once, then one after each of these waits. A try takes the
+/// chip up to 5 s.
+const CALL_AFTER: [Duration; 4] =
+    [Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(80)];
+/// We call a device this long after it paired, once it has looked at our services.
 const AFTER_PAIRING: Duration = Duration::from_secs(15);
 /// For a device that opened one channel, or that we are connecting to.
 const SLOW: Duration = Duration::from_secs(20);
@@ -60,7 +61,7 @@ pub trait Reader: Sync {
     fn report(&self, address: &str, kind: u8, id: u8) -> Option<Vec<u8>>;
     /// A report from a device: an output report, or with `feature` a feature report.
     fn output(&self, address: &str, feature: bool, report: &[u8]);
-    /// Whether a device that connects by itself is welcome.
+    /// Whether a device that we didn't call for the active slot is welcome.
     fn welcome(&self, address: &str) -> bool;
     /// How much a connected device should stay, when one has to go: 2 for the active slot's,
     /// 1 for one in use, 0 for one that sits idle.
@@ -71,7 +72,9 @@ pub trait Reader: Sync {
     fn named(&self, address: &str, name: &str);
     /// The device ended the pairing.
     fn unplugged(&self, address: &str);
-    /// The radio is on, but nothing can connect.
+    /// The device failed the key check; `forgotten`: it has no key for us any more.
+    fn refused(&self, address: &str, forgotten: bool);
+    /// The service broke: the firmware switches the chip off.
     fn failed(&self);
     /// For the log.
     fn label(&self, address: &str) -> String;
@@ -313,6 +316,37 @@ enum Fate {
     Unplugged,
 }
 
+/// The tries to reach one device: how many were made, and when the next is due.
+struct Calls {
+    address: String,
+    made: usize,
+    next: Instant,
+    /// Its link timed out: the tries go on when the slot changes or the link's end is seen.
+    lost: bool,
+    /// That it wasn't reached is logged once a series.
+    said: bool,
+}
+
+impl Calls {
+    fn at_once(address: &str, now: Instant) -> Calls {
+        Calls { address: address.into(), made: 0, next: now, lost: false, said: false }
+    }
+
+    /// Its link timed out: as if the first try failed just now.
+    fn after_loss(address: &str, now: Instant) -> Calls {
+        Calls { address: address.into(), made: 1, next: now + CALL_AFTER[0], lost: true, said: false }
+    }
+
+    fn over(&self) -> bool {
+        self.made > CALL_AFTER.len()
+    }
+
+    fn tried(&mut self, now: Instant) {
+        self.next = now + CALL_AFTER.get(self.made).copied().unwrap_or_default();
+        self.made += 1;
+    }
+}
+
 struct Session {
     reader: &'static dyn Reader,
     mgmt: Mgmt,
@@ -345,22 +379,18 @@ struct Session {
     accept_pause: Instant,
     /// What the kernel has.
     keys: Vec<(String, LinkKey)>,
+    /// Visible and taking calls: only while pairing.
     pairing: bool,
-    /// The device we look for, how often we did and when to do it again.
-    target: Option<String>,
-    tries: u32,
-    next_try: Instant,
-    presses: u32,
-    /// Since when nobody could connect, and whether calls are refused for that.
-    nobody_since: Option<Instant>,
-    unreachable: bool,
-    /// After a failed switch of that, when to try again.
+    /// After a failed switch of `pairing`, when to try again.
     switch_again: Instant,
+    /// The active slot's device.
+    target: Option<String>,
+    /// Devices being reached, the target's first.
+    calls: Vec<Calls>,
+    presses: u32,
 }
 
-/// Calls are refused once nobody could connect for this long.
-const UNREACHABLE_AFTER: Duration = Duration::from_secs(2);
-/// A switch of that which failed is tried again after this.
+/// A failed switch of `pairing` is tried again after this.
 const SWITCH_AGAIN: Duration = Duration::from_millis(500);
 
 fn peer(address: &str) -> Vec<u8> {
@@ -427,7 +457,8 @@ impl Session {
             ("service", op::ADD_UUID, hid),
             ("class", op::SET_CLASS, bluez::CLASS_KEYBOARD.to_vec()),
             ("keys", op::LOAD_LINK_KEYS, key_params(&wanted.keys)),
-            ("connectable", op::SET_CONNECTABLE, vec![1]),
+            // Devices can't call us: `visible` turns that on while pairing.
+            ("not connectable", op::SET_CONNECTABLE, vec![0]),
         ];
         for (what, opcode, params) in bluez::peripheral_setup(&visible_name(product), false).into_iter().chain(ours) {
             if let Err(e) = mgmt.command(opcode, &params) {
@@ -461,13 +492,10 @@ impl Session {
             accept_pause: Instant::now(),
             keys: wanted.keys,
             pairing: false,
-            target: None,
-            tries: 0,
-            next_try: Instant::now(),
-            presses: wanted.presses,
-            nobody_since: None,
-            unreachable: false,
             switch_again: Instant::now(),
+            target: None,
+            calls: Vec::new(),
+            presses: wanted.presses,
         })
     }
 
@@ -513,11 +541,13 @@ impl Session {
 
     /// The radio goes off.
     fn close(&mut self) {
+        // The chip goes off before it can say the links ended: `remove` says it then.
+        self.links = None;
         while !self.clients.is_empty() {
             self.remove(0);
         }
         if self.pairing {
-            self.command("not visible", op::SET_DISCOVERABLE, &[0, 0, 0]);
+            self.visible(false);
         }
     }
 
@@ -553,7 +583,7 @@ impl Session {
         self.shunned.push((address.into(), now, now + how_long));
     }
 
-    /// Whether a device that connects by itself gets its channels: one we know, not sent
+    /// Whether a device that we didn't call gets its channels: one we know, not sent
     /// away just now, and welcome to the firmware. The one we want may come back sooner.
     fn admits(&self, address: &str) -> bool {
         let wanted = self.reader.wanted();
@@ -580,77 +610,88 @@ impl Session {
 
     fn follow(&mut self) {
         let wanted = self.reader.wanted();
-        self.refuse_calls(wanted.keys.is_empty() && !wanted.pairing);
         let gone: Vec<String> = self.keys.iter().map(|k| &k.0).filter(|a| !wanted.keys.iter().any(|k| k.0 == **a)).cloned().collect();
         self.keys = wanted.keys;
         for address in gone {
             self.unpair(&address);
         }
-        // Only once the chip takes calls again: it can't be visible otherwise.
-        if wanted.pairing != self.pairing && !(wanted.pairing && self.unreachable) {
-            self.pairing = wanted.pairing;
-            self.command("pairing", op::SET_BONDABLE, &[self.pairing as u8]);
-            self.command("visible", op::SET_DISCOVERABLE, &[self.pairing as u8, 0, 0]);
-            say!("bluetooth: {}", if self.pairing { "visible" } else { "no longer visible" });
-        }
         let now = Instant::now();
+        if wanted.pairing != self.pairing && now >= self.switch_again {
+            if self.visible(wanted.pairing) {
+                self.pairing = wanted.pairing;
+                say!("bluetooth: {}", if self.pairing { "visible" } else { "no longer visible" });
+            } else {
+                // Half on would leave page scan on: all off until the next try.
+                if wanted.pairing {
+                    self.visible(false);
+                }
+                self.switch_again = now + SWITCH_AGAIN;
+            }
+        }
         if wanted.connect != self.target {
-            (self.target, self.tries, self.next_try) = (wanted.connect, 0, now);
-            let target = &self.target;
-            self.clients.retain(|c| !matches!(c.stage, Stage::OpeningControl | Stage::OpeningInterrupt(_)) || Some(&c.address) == target.as_ref());
+            // The slot left behind is not looked for any more, unless its link timed out.
+            if let Some(old) = std::mem::replace(&mut self.target, wanted.connect) {
+                self.calls.retain(|c| c.address != old || c.lost);
+            }
+            if let Some(t) = self.target.clone() {
+                self.call(Calls::at_once(&t, now));
+            }
+            let calls = &self.calls;
+            self.clients.retain(|c| !matches!(c.stage, Stage::OpeningControl | Stage::OpeningInterrupt(_)) || calls.iter().any(|k| k.address == c.address));
         }
         if wanted.presses != self.presses {
-            (self.presses, self.tries) = (wanted.presses, 0);
+            self.presses = wanted.presses;
+            if let Some(t) = self.target.clone().filter(|t| self.client(t).is_none()) {
+                self.call(Calls::at_once(&t, now));
+            }
         }
-        let Some(address) = self.target.clone() else { return };
-        if self.tries >= TRIES || now < self.next_try || self.client(&address).is_some() {
+        // A series ends after its last try, once that has failed or worked.
+        let (keys, clients, reader) = (&self.keys, &self.clients, &self.reader);
+        self.calls.retain(|c| {
+            let done = c.over() && !clients.iter().any(|k| k.address == c.address);
+            if done {
+                say!("bluetooth: {} not reached, no more tries", reader.label(&c.address));
+            }
+            keys.iter().any(|k| k.0 == c.address) && !done
+        });
+        // One at a time: the chip pages one device anyway.
+        if self.clients.iter().any(|c| matches!(c.stage, Stage::OpeningControl | Stage::OpeningInterrupt(_))) {
             return;
         }
-        (self.tries, self.next_try) = (self.tries + 1, now + RETRY);
+        let clients = &self.clients;
+        let Some(c) = self.calls.iter_mut().find(|c| !c.over() && now >= c.next && !clients.iter().any(|k| k.address == c.address)) else { return };
+        c.tried(now);
+        let address = c.address.clone();
         match bluez::connect(&address, PSM_CONTROL) {
             Ok(control) => self.clients.push(Client::new(address, control, Stage::OpeningControl)),
             Err(e) => self.not_reached(&address, &e.to_string()),
         }
     }
 
-    /// With no slots filled and not pairing, no device may connect: the chip stops listening
-    /// for calls, until that changes.
-    fn refuse_calls(&mut self, nobody: bool) {
-        let idle = nobody && self.links.is_some() && self.clients.is_empty() && self.askers.is_empty() && self.known_links.is_empty();
-        if !idle {
-            self.nobody_since = None;
-            self.reachable();
-            return;
-        }
-        let since = *self.nobody_since.get_or_insert_with(Instant::now);
-        if !self.unreachable && since.elapsed() >= UNREACHABLE_AFTER && self.switch_connectable(false) {
-            say("bluetooth: no slots: not connectable");
+    /// Starts a new series of tries for a device; the target's goes first.
+    fn call(&mut self, mut calls: Calls) {
+        // A link that timed out stays looked for, whatever slot is chosen meanwhile.
+        calls.lost |= self.calls.iter().any(|c| c.address == calls.address && c.lost);
+        self.calls.retain(|c| c.address != calls.address);
+        let first = self.target.as_ref() == Some(&calls.address);
+        self.calls.insert(if first { 0 } else { self.calls.len() }, calls);
+    }
+
+    /// Pairing on or off; returns whether every step worked. Discoverable needs connectable.
+    fn visible(&mut self, on: bool) -> bool {
+        if on {
+            self.command("connectable", op::SET_CONNECTABLE, &[1]) && self.command("pairing", op::SET_BONDABLE, &[1]) && self.command("visible", op::SET_DISCOVERABLE, &[1, 0, 0])
+        } else {
+            let hidden = self.command("not visible", op::SET_DISCOVERABLE, &[0, 0, 0]);
+            let done = self.command("not pairing", op::SET_BONDABLE, &[0]);
+            self.command("not connectable", op::SET_CONNECTABLE, &[0]) && hidden && done
         }
     }
 
-    fn reachable(&mut self) {
-        if self.unreachable && self.switch_connectable(true) {
-            say_seldom!("bluetooth: connectable again");
-        }
-    }
-
-    /// Whether it worked; on is tried again a little later when it failed.
-    fn switch_connectable(&mut self, on: bool) -> bool {
-        if Instant::now() < self.switch_again {
-            return false;
-        }
-        let done = self.command(if on { "connectable" } else { "not connectable" }, op::SET_CONNECTABLE, &[on as u8]);
-        // Off counts even when it failed: it may have worked after all, its answer lost.
-        self.unreachable = !(on && done);
-        if !done {
-            self.switch_again = Instant::now() + SWITCH_AGAIN;
-        }
-        done
-    }
-
-    /// Once for each series of attempts: the log has no room for more.
-    fn not_reached(&self, address: &str, why: &str) {
-        if self.tries <= 1 {
+    /// Once for each series of tries: the log has no room for more.
+    fn not_reached(&mut self, address: &str, why: &str) {
+        if let Some(c) = self.calls.iter_mut().find(|c| c.address == address && !c.said) {
+            c.said = true;
             say!("bluetooth: {} not reached: {why}", self.reader.label(address));
         }
     }
@@ -672,13 +713,17 @@ impl Session {
     fn remove(&mut self, i: usize) -> String {
         let Client { address, told_up, .. } = self.clients.remove(i);
         if told_up {
-            say!("bluetooth: {} disconnected", self.reader.label(&address));
+            // The chip's events log the link's end with its reason; only without them here.
+            if !self.links.as_ref().is_some_and(|l| l.alive()) {
+                say!("bluetooth: {} disconnected", self.reader.label(&address));
+            }
             self.reader.connected(&address, false);
-            // Now we wait for a key, as a Bluetooth keyboard does: calling back at once could
-            // wake a PC that went to sleep.
+            // Now we wait for a key, as a Bluetooth keyboard does: calling back could wake a
+            // PC that went to sleep. Only a link that timed out is called back by itself.
+            self.calls.retain(|c| c.address != address || c.lost);
+            // Keys from before don't count.
             if self.target.as_ref() == Some(&address) {
-                // Keys from before don't count.
-                (self.tries, self.presses) = (TRIES, self.reader.wanted().presses);
+                self.presses = self.reader.wanted().presses;
             }
         }
         address
@@ -730,11 +775,10 @@ impl Session {
             return BUSY_WAIT;
         }
         let now = Instant::now();
-        let looking = self.target.as_ref().is_some_and(|t| self.tries < TRIES && self.client(t).is_none());
+        let next_call = self.calls.iter().filter(|c| !c.over() && self.client(&c.address).is_none()).map(|c| c.next).min();
         wait_until(now, until_beat(), [
-            looking.then_some(self.next_try),
-            // No slots: calls refused after a while; a failed switch of that tried again.
-            self.nobody_since.filter(|_| !self.unreachable).map(|t| t + UNREACHABLE_AFTER),
+            next_call,
+            // A failed switch of pairing, tried again.
             Some(self.switch_again),
             Some(self.accept_pause),
             self.diagnosis.asked.map(|t| t + Duration::from_millis(500)),
@@ -773,6 +817,13 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// A link to one of our devices. A handle comes back for a new link: the old entry is stale.
+    fn know_link(&mut self, handle: u16, address: &str) {
+        self.known_links.retain(|l| l.0 != handle && l.1 != address);
+        self.known_links.truncate(CONNECTIONS * 2);
+        self.known_links.push((handle, address.into()));
     }
 
     /// Whether a link is to one of our connected devices.
@@ -820,10 +871,7 @@ impl Session {
             match note {
                 linklog::Note::Made { handle, address, text } => {
                     if self.reader.wanted().keys.iter().any(|k| k.0 == address) {
-                        // A handle comes back for a new link: the old entry is stale.
-                        self.known_links.retain(|l| l.0 != handle && l.1 != address);
-                        self.known_links.truncate(CONNECTIONS * 2);
-                        self.known_links.push((handle, address));
+                        self.know_link(handle, &address);
                         say!("bluetooth: {} {text}", self.on_link(handle));
                     } else {
                         // Its handle may be one of ours before.
@@ -831,7 +879,37 @@ impl Session {
                         say_seldom!("bluetooth: a link not ours: {text}");
                     }
                 }
-                linklog::Note::Gone { handle } => self.known_links.retain(|l| l.0 != handle),
+                linklog::Note::Gone { handle, reason } => {
+                    match self.known_links.iter().position(|l| l.0 == handle) {
+                        Some(i) => {
+                            let (_, address) = self.known_links.remove(i);
+                            say!("bluetooth: {} link ended, reason {}", self.reader.label(&address), linklog::why(reason));
+                            // Out of range, or silent: called back from 10 s on.
+                            const TIMEOUT: u8 = 0x08;
+                            const LMP_TIMEOUT: u8 = 0x22;
+                            if matches!(reason, TIMEOUT | LMP_TIMEOUT) {
+                                self.call(Calls::after_loss(&address, Instant::now()));
+                            }
+                        }
+                        None => say_seldom!("bluetooth: a link not ours ended, reason {}", linklog::why(reason)),
+                    }
+                }
+                linklog::Note::Refused { handle, status } => match self.known_links.iter().find(|l| l.0 == handle).map(|l| l.1.clone()) {
+                    Some(address) => {
+                        say!("bluetooth: {} key check failed, status {}", self.reader.label(&address), linklog::why(status));
+                        // Other statuses are a link that broke meanwhile: its end says what follows.
+                        const KEY_FAILED: u8 = 0x05;
+                        const KEY_MISSING: u8 = 0x06;
+                        if matches!(status, KEY_FAILED | KEY_MISSING) {
+                            // Not called again until a key is pressed. A device without its key
+                            // leaves its slot, if we had one to give: else it is ours that is gone.
+                            let ours = self.keys.iter().any(|k| k.0 == address);
+                            self.calls.retain(|c| c.address != address);
+                            self.reader.refused(&address, status == KEY_MISSING && ours);
+                        }
+                    }
+                    None => say_seldom!("bluetooth: a link not ours failed the key check, status {}", linklog::why(status)),
+                },
                 // Only for a device in a slot, so others nearby can't fill the log. When we
                 // called, "not reached" says it already; 02 is a call we cancelled.
                 linklog::Note::Failed { address, status } => {
@@ -990,7 +1068,9 @@ impl Session {
                 if data[0] == 1 && self.reader.paired(&address, &name, key) {
                     say!("bluetooth: {} paired, key {}", self.reader.label(&address), bluez::key_kind(key.kind));
                     self.shunned.retain(|s| s.0 != address);
-                    (self.target, self.tries, self.next_try) = (Some(address), 0, Instant::now() + AFTER_PAIRING);
+                    let calls = Calls::at_once(&address, Instant::now() + AFTER_PAIRING);
+                    self.target = Some(address);
+                    self.call(calls);
                 } else {
                     // Not unpairing: the address may be one we know, from someone else.
                     say_seldom!("bluetooth: a pairing that does not last: refused");
@@ -1003,11 +1083,11 @@ impl Session {
             ev::PIN_REQUEST => {
                 self.command("pin", op::PIN_REFUSE, peer);
             }
+            // Failed key checks on our links are logged from the chip's event.
+            ev::PAIRING_FAILED if self.known_links.iter().any(|l| l.1 == address) => {}
             ev::PAIRING_FAILED => say_seldom!("bluetooth: pairing with {} failed, status {detail:02x}", self.reader.label(&address)),
-            ev::DISCONNECTED => {
-                self.names.retain(|n| n.0 != address);
-                say_seldom!("bluetooth: link to {} ended, reason {detail} (1 timeout, 2 us, 3 them, 4 pairing)", self.reader.label(&address))
-            }
+            // The link's end and its reason are logged from the chip's own event.
+            ev::DISCONNECTED => self.names.retain(|n| n.0 != address),
             _ => {}
         }
     }
@@ -1075,12 +1155,15 @@ impl Session {
         client.stage = Stage::Up(interrupt);
         let (address, told) = (client.address.clone(), client.told_up);
         client.told_up = true;
+        self.calls.retain(|c| c.address != address);
         // Who leads the link and who called: with two devices that once made keys and
         // braille slow, before every link asked for 10 ms (see diagnose).
         self.diagnosis.next = Some(Instant::now() + DIAGNOSIS_NEW);
         let role = match bluez::link(self.mgmt.device(), &address) {
             Ok(l) => {
                 self.clients[i].handle = Some(l.handle);
+                // A link made while pairing is ours too: its end is logged.
+                self.know_link(l.handle, &address);
                 format!("{}, {}", if l.lead { "we lead" } else { "it leads" }, if l.ours { "we called" } else { "it called" })
             }
             Err(e) => format!("role unknown: {e}"),
@@ -1096,7 +1179,7 @@ impl Session {
         while self.clients.iter().filter(|c| matches!(c.stage, Stage::Up(_))).count() > CONNECTIONS {
             let Some(old) = self.victim(&address) else { break };
             let gone = self.remove(old);
-            // Also if it keeps another channel open. A device that calls back by itself
+            // Also if it keeps another channel open. A device that keeps reconnecting
             // would push the next one away: it has to wait a minute.
             self.disconnect(&gone);
             self.shun(&gone, SENT_AWAY);
@@ -1114,7 +1197,8 @@ impl Session {
     fn serve(&mut self, i: usize) -> Fate {
         let client = &self.clients[i];
         if !matches!(client.stage, Stage::Up(_)) && client.since.elapsed() > SLOW {
-            self.not_reached(&client.address, "takes too long");
+            let address = client.address.clone();
+            self.not_reached(&address, "takes too long");
             return Fate::Leaves;
         }
         let opening = match &client.stage {
@@ -1128,7 +1212,7 @@ impl Session {
             Some(Ok(false)) => {}
             Some(Ok(true)) => match std::mem::replace(&mut self.clients[i].stage, Stage::Waiting) {
                 // The user may have chosen another slot since we started on this one.
-                Stage::OpeningInterrupt(_) if self.reader.wanted().connect.as_ref() != Some(&self.clients[i].address) => {
+                Stage::OpeningInterrupt(_) if !self.calls.iter().any(|c| c.address == self.clients[i].address) => {
                     return Fate::Leaves;
                 }
                 Stage::OpeningInterrupt(f) => {
@@ -1141,7 +1225,8 @@ impl Session {
                 },
             },
             Some(Err(e)) => {
-                self.not_reached(&client.address, &e.to_string());
+                let address = client.address.clone();
+                self.not_reached(&address, &e.to_string());
                 return Fate::Leaves;
             }
         }
@@ -1237,6 +1322,29 @@ fn wait_until(now: Instant, most: Duration, deadlines: impl IntoIterator<Item = 
 
 #[cfg(test)]
 mod tests {
+
+    /// When each try of a series is made, in seconds from `start`.
+    fn tries(mut c: Calls, start: Instant) -> Vec<u64> {
+        let mut at = Vec::new();
+        while !c.over() {
+            let now = c.next;
+            at.push((now - start).as_secs());
+            c.tried(now);
+        }
+        at
+    }
+
+    #[test]
+    fn calls_at_once_then_after_10_20_40_80_s_then_stops() {
+        let start = Instant::now();
+        assert_eq!(tries(Calls::at_once("a", start), start), [0, 10, 30, 70, 150]);
+    }
+
+    #[test]
+    fn a_timed_out_link_is_called_from_10_s_on() {
+        let start = Instant::now();
+        assert_eq!(tries(Calls::after_loss("a", start), start), [10, 30, 70, 150]);
+    }
 
     #[test]
     fn waits_for_the_nearest_deadline_ahead() {

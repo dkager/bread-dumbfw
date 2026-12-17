@@ -137,12 +137,6 @@ impl Chip {
         let number = sys::bluetooth_attach(self.uart.file()).map_err(|e| format!("attach: {e}"))? as u16;
         self.hci = Some(number);
         let mut mgmt = Mgmt::open_ready(number, Duration::from_secs(10))?;
-        // The kernel writes these itself whenever it sets page scan, at each power-on too,
-        // so they need no setting again.
-        match mgmt.command(op::SET_DEF_SYSTEM_CONFIG, &bluez::page_scan_config()) {
-            Ok(_) => say!("bluetooth: page scan {}", bluez::PAGE_SCAN_TEXT),
-            Err(e) => say!("bluetooth: page scan defaults: {e}"),
-        }
         // BLE is never used: the chip then needs no LE host state. Its answer shows in the
         // chip line ("ble host off").
         match mgmt.command(op::SET_LE, &[0]) {

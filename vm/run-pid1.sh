@@ -124,7 +124,6 @@ want 'settings: perkins off' "$saved"
 want 'settings: sleep after 10 min, off 30 min later' "$saved"
 want 'dumbfw: bluetooth: on after' "$log"
 want 'dumbfw: bluetooth: wifi asleep after' "$log"
-want 'dumbfw: bluetooth: page scan standard, every 2560 ms' "$log"
 want 'dumbfw: bluetooth: ble off' "$log"
 want 'dumbfw: bluetooth: we lead every link' "$log"
 if grep -q 'bluetooth: trace on' "$log"; then bad "a trace without the marker"; fi
@@ -169,12 +168,18 @@ run slots $with_profile
 want 'dumbfw: bluetooth: trace on' "$log"
 want 'dumbfw: slots: usb active' "$log"
 debugfs -R 'cat /userprofile/dumbfw-slots.txt' "$profile" 2>/dev/null | grep -v '^#' >"$WORK/pid1-slots.txt"
-printf 'active bt5\nbt1 06:05:04:03:02:01 secret phone\nbt2 00:00:5E:00:53:02 phone\nbt3 06:05:04:03:02:02 secret two\nkey 06:05:04:03:02:01 77777777777777777777777777777777 7 0\nkey 06:05:04:03:02:02 77777777777777777777777777777777 7 0\n' | cmp - "$WORK/pid1-slots.txt" || { cat "$WORK/pid1-slots.txt"; bad "not the right slots saved"; }
+printf 'active bt5\nbt1 06:05:04:03:02:01 secret phone\nbt2 00:00:5E:00:53:02 phone\nkey 06:05:04:03:02:01 77777777777777777777777777777777 7 0\n' | cmp - "$WORK/pid1-slots.txt" || { cat "$WORK/pid1-slots.txt"; bad "not the right slots saved"; }
 # Two connections at a time: the first stays connected in the background while the
 # second is in use.
 want 'dumbfw: bluetooth: bt1 connected' "$log"
 want 'fakechip: 39 bytes of capabilities, 40 cells' "$log"
-want 'dumbfw: bluetooth: no slots: not connectable' "$log"
+# Hosts don't call in: the reader calls them, and only after a timeout by itself.
+want 'fakechip: phone 1 calls, nobody answers' "$log"
+want 'dumbfw: bluetooth: bt1 link ended, reason 08 \(timeout\)' "$log"
+# Bluetooth off: the chip can't tell the links ended.
+want 'dumbfw: bluetooth: bt1 disconnected' "$log"
+want 'dumbfw: bluetooth: bt3 key check failed, status 06 \(key missing\)' "$log"
+want 'dumbfw: shown: bt3 forgotten by host' "$log"
 want 'dumbfw: bt3: VoiceOver on iOS' "$log"
 want 'dumbfw: bt3: the host speaks the standard braille protocol' "$log"
 want 'dumbfw: bt1: the host speaks HumanWare' "$log"
